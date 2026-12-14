@@ -47,6 +47,7 @@ class WarehousePreviewProvider:
         self._clock = clock
         self._lock = Lock()
         self._running = self._generation = self._ready = self._inventory = self._baseline = self._role = None
+        self._presentation_only = False
 
     @property
     def cleared_role(self):
@@ -129,6 +130,7 @@ class WarehousePreviewProvider:
     def invalidate(self):
         with self._lock:
             self._generation = self._ready = self._inventory = self._baseline = self._role = None
+            self._presentation_only = False
 
     def collect(
         self,
@@ -144,6 +146,7 @@ class WarehousePreviewProvider:
         role_result=None,
         recover_edges=False,
         timeout_seconds=SCAN_LIMIT,
+        presentation_scope=None,
     ):
         """Call from the queued scanner task, not from the Qt button.
 
@@ -157,9 +160,14 @@ class WarehousePreviewProvider:
                 raise IncompleteBackpack("种子仓库正在扫描")
             self._running = self._generation = ticket
             self._ready = self._inventory = self._baseline = self._role = None
+            self._presentation_only = presentation_scope is not None
         try:
             lab = LocalWindowPreview(
-                current_scope, self._clock, scan_limit=timeout_seconds, terminal_suffix=recover_edges
+                current_scope,
+                self._clock,
+                scan_limit=timeout_seconds,
+                terminal_suffix=recover_edges,
+                presentation_scope=presentation_scope,
             )
             terminal = ()
 
@@ -237,25 +245,34 @@ class WarehousePreviewProvider:
                 if self._running is ticket:
                     self._running = None
 
-    def current_native_inventory(self):
-        """Return stable identity for a freshly validated native application plan."""
+    def _checked_inventory(self, *, presenting=False):
         with self._lock:
             ready, inventory = self._ready, self._inventory
+            if not presenting and self._presentation_only:
+                raise IncompleteBackpack("只读扫描结果不能用于取放")
         if ready is None or inventory is None or not isinstance(inventory[0], tuple):
             raise IncompleteBackpack("没有同一仓库的当前原生库存")
-        if ready.current_inventory() != inventory:
+        if ready.current_inventory(presenting=presenting) != inventory:
             raise IncompleteBackpack("库存快照已变化")
         with self._lock:
             if self._ready is not ready or self._inventory is not inventory:
                 raise IncompleteBackpack("库存快照已变化")
         return inventory
 
+    def current_native_inventory(self):
+        """A write/session baseline still requires the active owner job."""
+        return self._checked_inventory()
+
+    def display_rows(self):
+        """Completed inventory rows only: no role, scope, grant or native baseline."""
+        return self._checked_inventory(presenting=True)[2]
+
     def preview(self, preset, *, priority=()):
         with self._lock:
             ready = self._ready
         if ready is None:
             raise IncompleteBackpack("没有完成的当前扫描")
-        plan = ready.preview(preset, priority=priority)
+        plan = ready.preview(preset, priority=priority, presenting=True)
         with self._lock:
             if self._ready is not ready:
                 raise IncompleteBackpack("当前预览已改变")
@@ -264,9 +281,13 @@ class WarehousePreviewProvider:
     def replacement(self, preset, *, priority=()):
         from ..pending_replacement import preview_replacement
 
-        inventory, baseline, _ = self.sealed_snapshot()
+        inventory = self._checked_inventory(presenting=True)
+        with self._lock:
+            baseline = self._baseline
+            if inventory is not self._inventory or baseline is None:
+                raise IncompleteBackpack("完整的待播格和库存尚未确认")
         result = preview_replacement(baseline, preset, priority=priority)
-        if self.current_native_inventory() is not inventory:
+        if self._checked_inventory(presenting=True) is not inventory:
             raise IncompleteBackpack("\u5f85\u64ad\u683c\u7684\u5e93\u5b58\u5df2\u53d8\u5316")
         return result
 
@@ -281,4 +302,4 @@ class WarehousePreviewProvider:
         # A long-running authorized sweep may outlive the display TTL. It must
         # still own this generation and re-read every row before any commit.
         with self._lock:
-            return inventory is not None and self._inventory is inventory
+            return not self._presentation_only and inventory is not None and self._inventory is inventory

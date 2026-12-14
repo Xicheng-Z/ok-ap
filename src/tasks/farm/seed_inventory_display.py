@@ -19,8 +19,7 @@ class InventoryDisplay:
     def from_scan(cls, provider):
         # This provider only publishes after the two endpoints, slot coverage,
         # individual card readings and terminal reread have all passed.
-        _, _, rows = provider.current_native_inventory()
-        return cls.from_rows(rows)
+        return cls.from_rows(provider.display_rows())
 
     @classmethod
     def from_stock(cls, stock):

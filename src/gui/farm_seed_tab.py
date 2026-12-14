@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ok.ui.qt.widget.CustomTab import CustomTab
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QMessageBox, QPushButton
+from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton
 
 from src.gui.farm_seed_panel import FarmSeedPanel, _stack_label
 from src.tasks.account.account_scope_store import load_overrides, update_overrides
@@ -38,7 +38,15 @@ class FarmSeedTab(CustomTab):
         self._poll.timeout.connect(self._finish_job)
 
         store = CategoryStore(load_overrides, update_overrides)
-        if not store.accounts():
+        self._account_error = ""
+        try:
+            use_local = not store.accounts()
+        except (ValueError, RuntimeError, OSError) as exc:
+            # The shared loader already preserves corrupt files. Missing-after-backup
+            # is not the same as a successfully read empty account registry.
+            self._account_error = str(exc) or "无法读取账号配置。未启用本地预设。"
+            use_local = False
+        if use_local:
             from src.core.user_data import USER_DATA
             from src.tasks.farm.local_seed_presets import local_category_store
 
@@ -49,6 +57,7 @@ class FarmSeedTab(CustomTab):
             translate=self.tr,
             start_scan=self._start_scan,
             start_navigation=self._start_navigation,
+            account_error=self._account_error,
             local_preview=preview_provider,
             start_operation=self._begin_operation,
             invalidate_capture=preview_provider.invalidate,
@@ -59,6 +68,11 @@ class FarmSeedTab(CustomTab):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWidgetResizable(False)
         self.vBoxLayout.setAlignment(Qt.AlignmentFlag(0))
+        if self._account_error:
+            warning = QLabel("种子预设已暂停。请修复账号配置后重启 OK-AP。\n" + self._account_error, self)
+            warning.setWordWrap(True)
+            self.add_widget(warning)
+            self.panel.setEnabled(False)
         self.add_widget(self.panel, 1)
         self.stop_button = QPushButton(self.tr("停止本轮"))
         self.stop_button.setMinimumHeight(32)
@@ -96,7 +110,8 @@ class FarmSeedTab(CustomTab):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.panel.reload_accounts()
+        if not self._account_error:
+            self.panel.reload_accounts()
 
     @staticmethod
     def _exiting(executor):
@@ -164,7 +179,13 @@ class FarmSeedTab(CustomTab):
         return hwnd, id(method), win32process.GetWindowThreadProcessId(hwnd)[1]
 
     def _start_navigation(self):
-        if self._operation or self._pending or self._read_token or self.panel._scanning is not None:
+        if (
+            self._account_error
+            or self._operation
+            or self._pending
+            or self._read_token
+            or self.panel._scanning is not None
+        ):
             return
         self.panel.setEnabled(False)
         self.panel.result.setPlainText("正在进入种子管理。不能自动切回时，请切回同一游戏窗口。")
@@ -181,6 +202,8 @@ class FarmSeedTab(CustomTab):
     def _start_scan(
         self, completed, *, grid_only=False, return_focus=True, navigate_only=False, operation=None, selection=None
     ):
+        if self._account_error:
+            raise ValueError(self._account_error)
         executor = self.executor
         if executor is None:
             raise ValueError("请先连接本机国服游戏窗口（WGC），用于进入种子仓库。")
@@ -269,6 +292,8 @@ class FarmSeedTab(CustomTab):
                 error = str(exc)
             except Exception:
                 error = error or "只读核对未完成。"
+            if error:
+                self.panel.local_preview.invalidate()
             if error or return_focus:
                 from src.gui.farm_result_focus import return_to_farm_results
 
@@ -285,7 +310,7 @@ class FarmSeedTab(CustomTab):
 
     def _begin_operation(self, replace):
 
-        if replace is not False and replace not in ("default", "automatic"):
+        if self._account_error or (replace is not False and replace not in ("default", "automatic")):
             return
         if self._operation or self.panel._scanning is not None or self.panel.scan_mode.currentData():
             return

@@ -110,6 +110,7 @@ class FarmWarehousePreviewTask(BaseGameTask):
             capture_timed=port.capture,
             input_layer=port.mouse,
             binding_current=port.current,
+            presentation_current=port.presentation_current,
             manual=port.manual,
             wait=port.wait,
             report_observation=lambda page: log.info(f"warehouse_page_quality {page}"),
@@ -177,24 +178,23 @@ class FarmWarehousePreviewTask(BaseGameTask):
 
         viewport = WarehouseViewport.bind(tuple(win32gui.GetClientRect(hwnd)[2:]))
 
-        job = self.executor.current_job
+        executor = self.executor
+        job = executor.current_job
         bound_interaction = getattr(device, "interaction", None)
 
-        def same_binding():
+        def same_device_binding():
             return (
-                job is not None
-                and self.executor.current_job is job
-                and not job.cancel_requested
-                and self.executor.current_task is None
-                and not self.executor.exit_event.is_set()
+                self.executor is executor
+                and executor.device_manager is device
+                and not executor.exit_event.is_set()
                 and method.connected()
                 and (
                     manual
                     or (
                         isinstance(bound_interaction, GameInteraction)
                         and getattr(device, "interaction", None) is bound_interaction
-                        and self.executor.interaction is bound_interaction
-                        and self.executor.method is method
+                        and executor.interaction is bound_interaction
+                        and executor.method is method
                         and bound_interaction.hwnd_window is window
                         and bound_interaction.hwnd == hwnd
                     )
@@ -211,6 +211,18 @@ class FarmWarehousePreviewTask(BaseGameTask):
                 and not win32gui.IsIconic(top)
                 and tuple(win32gui.GetClientRect(hwnd)[2:]) == viewport.size
             )
+
+        def same_binding():
+            return (
+                job is not None
+                and executor.current_job is job
+                and not job.cancel_requested
+                and executor.current_task is None
+                and same_device_binding()
+            )
+
+        def presentation_current():
+            return same_device_binding() and method.capture_hwnd == hwnd
 
         def request_focus(confirmed):
             # Standard permitted part of the framework's activation path.
@@ -317,6 +329,7 @@ class FarmWarehousePreviewTask(BaseGameTask):
             mouse=None if manual else mouse,
             manual=manual,
             current=same_binding,
+            presentation_current=presentation_current,
             engine=engine,
             wait=wait,
             front=front,

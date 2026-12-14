@@ -110,11 +110,13 @@ class FarmSeedPanel(QWidget):
         start_operation,
         translate=None,
         start_navigation=None,
+        account_error="",
     ):
         super().__init__()
         self.local_preview = local_preview
         self._start_scan = start_scan
         self._start_navigation = start_navigation
+        self._account_error = account_error
         self._translate = translate
         self.store = store
         self.invalidate_capture = invalidate_capture
@@ -415,7 +417,7 @@ class FarmSeedPanel(QWidget):
         selected = self._selected_kinds()
         try:
             priority = self.store.load_priority(self.account.currentData()) if self.prefs else ()
-            display = InventoryDisplay.load(self.store, self.account.currentData())
+            display = InventoryDisplay.load(self.store, self.account.currentData()) if self.prefs else None
         except (ValueError, OSError, RuntimeError):
             priority, display = (), None
         order = self._row_order or tuple(
@@ -509,6 +511,8 @@ class FarmSeedPanel(QWidget):
         try:
             self.account.clear()
             self.account.addItem(self.tr("请选择账号"), "")
+            if self._account_error:
+                raise ValueError(self._account_error)
             for key, label in self.store.accounts().items():
                 self.account.addItem(label, key)
             self.account.setCurrentIndex(max(0, self.account.findData(before)))

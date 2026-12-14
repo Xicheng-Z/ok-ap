@@ -37,8 +37,9 @@ def checked_time(value):
 class LocalWindowPreview:
     """Separate scan deadline and snapshot expiry, without verified account claims."""
 
-    def __init__(self, current_scope, clock, *, scan_limit=SCAN_LIMIT, terminal_suffix=False):
+    def __init__(self, current_scope, clock, *, scan_limit=SCAN_LIMIT, terminal_suffix=False, presentation_scope=None):
         self._current_scope = current_scope
+        self._presentation_scope = presentation_scope or current_scope
         self._clock = clock
         self._scan_limit = scan_limit
         self._terminal_suffix = terminal_suffix
@@ -62,13 +63,14 @@ class LocalWindowPreview:
             and other.hut == scope.hut
         )
 
-    def _now(self):
+    def _now(self, *, presenting=False):
         try:
             now = checked_time(self._clock())
         except IncompleteBackpack:
             self.invalidate()
             raise
-        if not self._same_scope(self._current_scope()):
+        read_scope = self._presentation_scope if presenting else self._current_scope
+        if not self._same_scope(read_scope()):
             self._stop("采集窗口或仓库已改变")
         if self._last_seen is not None and now < self._last_seen:
             self._stop("采集时钟倒退")
@@ -136,17 +138,17 @@ class LocalWindowPreview:
         self._ticket = None
         self._pages = []
 
-    def _report(self):
+    def _report(self, *, presenting=False):
         if self._ready is None:
             raise IncompleteBackpack("没有完成的当前扫描")
-        now = self._now()
+        now = self._now(presenting=presenting)
         if not 0 <= now - self._ready[0] < PREVIEW_LIMIT:
             self._stop("预览已过期")
         return self._ready
 
-    def current_inventory(self):
+    def current_inventory(self, *, presenting=False):
         """Return trusted seed card data, not a user-entered report."""
-        stamp, report = self._report()
+        stamp, report = self._report(presenting=presenting)
         if self._scope is None:
             self._stop("采集窗口或仓库已改变")
         return (
@@ -155,8 +157,8 @@ class LocalWindowPreview:
             tuple((card.seed, card.stars, card.quantity) for card in report.verified_cards),
         )
 
-    def preview(self, preset, *, max_counts=None, priority=()):
-        snap = self._report()
+    def preview(self, preset, *, max_counts=None, priority=(), presenting=False):
+        snap = self._report(presenting=presenting)
         if not isinstance(preset, CategoryPreset):
             raise ValueError("请选择有效预设")
         report = snap[1]
@@ -167,7 +169,7 @@ class LocalWindowPreview:
         plan = preview_scanned_quantities(
             preset, preset.resolve_demand(max_counts), rows, priority, empty_verified=not report.positions
         )
-        if self._report() is not snap:
+        if self._report(presenting=presenting) is not snap:
             raise IncompleteBackpack("当前预览已改变")
         return plan
 

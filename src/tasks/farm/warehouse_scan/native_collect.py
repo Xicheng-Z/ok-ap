@@ -56,6 +56,7 @@ def collect_native(
     report_motion=None,
     recover_edges=False,
     scan_permitted=None,
+    presentation_current=None,
 ):
     """Automatic recovery restarts only the read-only inventory pass.
 
@@ -109,6 +110,14 @@ def collect_native(
             if client.foreground_handle() not in (hwnd, root):
                 raise _ScanFocusLost("扫描时游戏失去前台")
         return scope if binding_current is None or binding_current() else None
+
+    def presentation_scope():
+        # No focus request, active job or input. A changed native binding invalidates
+        # the completed display even if a new task attached to the same HWND.
+        try:
+            return scope if same_window() and presentation_current and presentation_current() is True else None
+        except Exception:
+            return None
 
     def focused():
         return current() is scope and client.foreground_handle() in (hwnd, root)
@@ -229,6 +238,7 @@ def collect_native(
             report_observation=report_observation,
             pending_pair=pending_pair,
             role_result=role_result,
+            presentation_scope=presentation_scope if presentation_current is not None else None,
             recover_edges=recover_edges,
             timeout_seconds=timeout_seconds,
         )

@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
 
 from src.tasks.farm.category_plan import CategoryPreset
 from src.tasks.farm.hut_navigation import NavigationError, Result
@@ -73,6 +73,8 @@ class PresetControls(TestCase):
         )
         self.port = NS(
             current=lambda: True,
+            presentation_current=lambda: True,
+            manual=False,
             capture=self.capture,
             binding=(1, id(self.method)),
             client=self.client,
@@ -547,6 +549,69 @@ class PresetControls(TestCase):
         self.assertEqual(self.events, [])
         self.assertIn("未能确认种子仓库", self.panel.result.toPlainText())
 
+    def test_finished_scan_displays_and_saves_after_job_released_without_write_baseline(self):
+        from src.tasks.farm.seed_inventory_display import InventoryDisplay
+        from src.tasks.farm.warehouse_scan.preview_runtime import preview_provider
+
+        self.port.current = lambda: self.executor.current_job is not None
+        self.focus.side_effect = lambda executor: self.assertIsNone(executor.current_job)
+        self.panel.scan_button.click()
+        QApplication.processEvents()
+        self.assertIn("全仓库存", self.panel.result.toPlainText())
+        self.assertEqual(self.panel.stock_labels["corn"].text(), "150 颗")
+        saved = InventoryDisplay.load(self.store, LOCAL_SCOPE)
+        assert saved is not None
+        self.assertEqual(saved.counts["wheat"], {3: 160})
+        self.assertEqual(self.executor.submit.call_count, 1)
+        self.assertNotIn("seed_store", self.events)
+        with self.assertRaisesRegex(IncompleteBackpack, "只读"):
+            preview_provider.sealed_snapshot()
+        self.assertEqual(preview_provider.display_rows(), (("corn", 3, 150), ("wheat", 3, 160)))
+
+    def test_finished_scan_rejects_changed_capture_binding_before_display(self):
+        from src.tasks.farm.seed_inventory_display import InventoryDisplay
+
+        self.port.current = lambda: self.executor.current_job is not None
+
+        def switch(executor):
+            self.assertIsNone(executor.current_job)
+            self.device.capture_method = object()
+
+        self.focus.side_effect = switch
+        self.panel.scan_button.click()
+        QApplication.processEvents()
+        self.assertIn("采集窗口或仓库已改变", self.panel.result.toPlainText())
+        self.assertIsNone(InventoryDisplay.load(self.store, LOCAL_SCOPE))
+
+    def test_finished_scan_respects_invalidated_generation_before_display(self):
+        from src.tasks.farm.seed_inventory_display import InventoryDisplay
+        from src.tasks.farm.warehouse_scan.preview_runtime import preview_provider
+
+        self.port.current = lambda: self.executor.current_job is not None
+        self.focus.side_effect = lambda _: preview_provider.invalidate()
+        self.panel.scan_button.click()
+        QApplication.processEvents()
+        self.assertIn("未完成扫描", self.panel.result.toPlainText())
+        self.assertIsNone(InventoryDisplay.load(self.store, LOCAL_SCOPE))
+
+    def test_finished_scan_respects_original_completion_ttl(self):
+        from src.tasks.farm.seed_inventory_display import InventoryDisplay
+        from src.tasks.farm.warehouse_scan.preview_runtime import preview_provider
+
+        self.port.current = lambda: self.executor.current_job is not None
+        clock = Mock(side_effect=perf_counter)
+
+        def delay(executor):
+            self.assertIsNone(executor.current_job)
+            clock.side_effect = lambda: perf_counter() + 31
+
+        self.focus.side_effect = delay
+        with patch.object(preview_provider, "_clock", clock):
+            self.panel.scan_button.click()
+            QApplication.processEvents()
+        self.assertIn("预览已过期", self.panel.result.toPlainText())
+        self.assertIsNone(InventoryDisplay.load(self.store, LOCAL_SCOPE))
+
     def test_manual_inventory_scan_does_not_nav_or_write(self):
         self.panel.manual.setChecked(True)
         self.panel.scan_button.click()
@@ -694,3 +759,50 @@ class FrameworkIntegration(TestCase):
         self.assertEqual((config["onetime_tasks"], config["trigger_tasks"]), entries)
         for initial in entries:
             self.assertFalse(any(cls == "FarmWarehousePreviewTask" for _, cls in initial))
+
+
+class CorruptAccountEntry(TestCase):
+    def test_preset_tab_survives_loader_backup_without_switching_to_local(self):
+        from shiboken6 import delete
+
+        from src.gui.farm_seed_tab import FarmSeedTab
+        from src.tasks.account import account_scope_store as account
+
+        qt = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(qt)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "account_overrides.json"
+            bad = b'{"accounts":'
+            source.write_bytes(bad)
+            prior_backup = source.with_suffix(".json.corrupt")
+            prior_backup.write_bytes(b"older recovery")
+            with (
+                patch.object(account, "_STORE_PATH", str(source)),
+                patch.object(account, "_LEGACY_STORE_PATH", str(root / "legacy.json")),
+                patch.object(account, "_CACHE_MTIME", account._UNSET),
+                patch.object(account, "_CACHE_DATA", account._CACHE_DATA),
+                patch("src.tasks.farm.local_seed_presets.local_category_store") as local,
+            ):
+                tab = FarmSeedTab()
+                try:
+                    tab.show()
+                    QApplication.processEvents()
+                    self.assertTrue(tab.isVisible())
+                    self.assertFalse(tab.panel.isEnabled())
+                    self.assertEqual(tab.panel.account.count(), 1)
+                    self.assertTrue(any("种子预设已暂停" in q.text() for q in tab.findChildren(QLabel)))
+                    self.assertIn("账号覆盖配置文件损坏", tab.panel.result.toPlainText())
+                    local.assert_not_called()
+                    self.assertFalse(
+                        source.exists(), "the existing loader should preserve the corrupt file as a backup"
+                    )
+                    self.assertEqual(prior_backup.read_bytes(), b"older recovery")
+                    self.assertEqual([f.read_bytes() for f in root.glob("*.corrupt-*")], [bad])
+                    self.assertCountEqual(
+                        [f.name for f in root.iterdir()],
+                        [prior_backup.name, *[f.name for f in root.glob("*.corrupt-*")]],
+                    )
+                finally:
+                    tab.close()
+                    delete(tab)
