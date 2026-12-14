@@ -187,12 +187,41 @@ class FarmReleaseReplay(ui.PresetControls):
         self.enterContext(patch.object(NativeSession, "__init__", init_timed))
         self.enterContext(patch("src.tasks.farm.warehouse_pending.read_visible_pending", side_effect=pending))
         self.enterContext(patch.object(self.task, "click", new=send))
+        from src.tasks.farm.hut_navigation import Observation as NavPage
+        from src.tasks.farm.hut_navigation import confirm_once
+
+        walked = []
+        current = 0
+        now = 1.0
+
+        def next_state(state):
+            nonlocal current
+            self.assertEqual(self.events, [], "No stock operation can run while navigating")
+            self.assertEqual(state.page, current)
+            current += 1
+            walked.append(state.page)
+            return True
+
+        def wait_nav(delay):
+            nonlocal now
+            now += delay
+
+        self.navigate.side_effect = lambda *_: confirm_once(
+            lambda frame: NavPage(frame, {2: (1285, 964), 3: (1582, 962)}.get(frame)),
+            lambda: (current, now),
+            lambda: True,
+            wait_nav,
+            next_state,
+            clock=lambda: now,
+            timeout=2,
+        )
         with patch.object(panel, "show_outcome", wraps=panel.show_outcome) as render:
             panel.start_button.click()
             QApplication.processEvents()
             message = panel.result.toPlainText()
             render.assert_called_once()
             result = render.call_args.args[0]
+        self.assertEqual(walked, [0, 1, 2, 3], message)
         self.assertEqual(self.events[:3], ["seed_batch_unload_once", "seed_batch_unload_once", "scan"], message)
         self.assertEqual(self.events.count("seed_batch_unload_once"), 2, message)
         self.assertEqual(self.events.count("scan"), 1, message)

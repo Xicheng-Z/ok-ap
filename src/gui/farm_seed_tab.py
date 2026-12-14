@@ -11,6 +11,15 @@ from PySide6.QtWidgets import QMessageBox, QPushButton
 from src.gui.farm_seed_panel import FarmSeedPanel, _stack_label
 from src.tasks.account.account_scope_store import load_overrides, update_overrides
 from src.tasks.farm.category_plan import CategoryStore
+from src.tasks.farm.hut_navigation import NavigationError, navigate_to_warehouse
+
+
+def _selection_current(store, selection):
+    if selection is None:
+        return True
+    account, index, preset, priority = selection
+    prefs, latest = store.load_for_preview(account)
+    return prefs.presets[index] == preset and latest == priority
 
 
 class FarmSeedTab(CustomTab):
@@ -22,6 +31,7 @@ class FarmSeedTab(CustomTab):
         self._task = None
         self._pending = None
         self._read_token = None
+        self._approval_target = None
         self.destroyed.connect(lambda *_: self._cancel_operation())
         self._poll = QTimer(self)
         self._poll.setInterval(80)
@@ -38,6 +48,7 @@ class FarmSeedTab(CustomTab):
             store,
             translate=self.tr,
             start_scan=self._start_scan,
+            start_navigation=self._start_navigation,
             local_preview=preview_provider,
             start_operation=self._begin_operation,
             invalidate_capture=preview_provider.invalidate,
@@ -149,13 +160,30 @@ class FarmSeedTab(CustomTab):
             )
             != hwnd
         ):
-            raise ValueError("请先连接本机国服游戏窗口（WGC），并打开种子仓库。")
+            raise ValueError("请先连接本机国服游戏窗口（WGC），用于进入种子仓库。")
         return hwnd, id(method), win32process.GetWindowThreadProcessId(hwnd)[1]
 
-    def _start_scan(self, completed, *, grid_only=False, return_focus=True):
+    def _start_navigation(self):
+        if self._operation or self._pending or self._read_token or self.panel._scanning is not None:
+            return
+        self.panel.setEnabled(False)
+        self.panel.result.setPlainText("正在进入种子管理。不能自动切回时，请切回同一游戏窗口。")
+
+        def finish(error):
+            self.panel.setEnabled(True)
+            self.panel.result.setPlainText(error or "已确认种子仓库。只导航，没有扫描或取放。")
+
+        try:
+            self._start_scan(finish, return_focus=False, navigate_only=True)
+        except (ValueError, RuntimeError, OSError) as exc:
+            finish(str(exc))
+
+    def _start_scan(
+        self, completed, *, grid_only=False, return_focus=True, navigate_only=False, operation=None, selection=None
+    ):
         executor = self.executor
         if executor is None:
-            raise ValueError("请先连接本机国服游戏窗口（WGC），并打开种子仓库。")
+            raise ValueError("请先连接本机国服游戏窗口（WGC），用于进入种子仓库。")
         if (
             self._pending
             or self._read_token
@@ -173,6 +201,8 @@ class FarmSeedTab(CustomTab):
         except Exception as exc:
             raise ValueError("没有可用的本机 WGC 窗口，未开始。") from exc
         task = self._task
+        store = self.panel.store
+        self._approval_target = None
         self.panel.local_preview.invalidate()
         task.scan_error = "只读扫描已取消或未启动"
         task.manual_scroll = self.panel.scan_mode.currentData() is True
@@ -180,7 +210,7 @@ class FarmSeedTab(CustomTab):
         task.approval_grid = None
         token = self._read_token = Event()
 
-        def scan():
+        def checked_owner():
             current = executor.current_job
             if (
                 self.executor is not executor
@@ -192,11 +222,35 @@ class FarmSeedTab(CustomTab):
                 or executor.current_task is not None
                 or executor.exclusive_owner
                 or self._exiting(executor)
+                or executor.blocked_by_pause()
+                or (operation is not None and (operation.is_set() or self._operation is not operation))
                 or self._target(executor) != target
             ):
                 raise ValueError("连接、窗口或任务已变更。")
+
+        def scan():
+            checked_owner()
+            if not _selection_current(store, selection):
+                raise ValueError("已保存的预设发生变化，未操作。")
+            if navigate_only or not task.manual_scroll:
+                try:
+                    navigate_to_warehouse(executor, token, target)
+                except NavigationError as exc:
+                    task.scan_error = str(exc)
+                    return None
+                checked_owner()
+                if navigate_only:
+                    task.scan_error = ""
+                    return None
+                if not _selection_current(store, selection):
+                    raise ValueError("导航时预设发生变化，没有取放。")
             task.requested_window = target
             task.run()
+            if grid_only and not task.scan_error and task.approval_grid is not None:
+                checked_owner()
+                # Return the pre-navigation identity through this exact read Future.
+                return target
+            return None
 
         def finish(future):
             if self._read_token is not token:
@@ -206,9 +260,13 @@ class FarmSeedTab(CustomTab):
             task.inspect_grid_only = task.manual_scroll = False
             error = task.scan_error
             try:
-                future.result()
+                approved = future.result()
                 if token.is_set() or self.executor is not executor:
                     error = "本次操作已取消。"
+                elif not error and grid_only:
+                    self._approval_target = approved
+            except ValueError as exc:
+                error = str(exc)
             except Exception:
                 error = error or "只读核对未完成。"
             if error or return_focus:
@@ -218,7 +276,8 @@ class FarmSeedTab(CustomTab):
             completed(error)
 
         try:
-            job = executor.submit(scan, owner=token, name="种子预设 · 只读核对")
+            title = "种子预设 · 只导航" if navigate_only else "种子预设 · 只读核对"
+            job = executor.submit(scan, owner=token, name=title)
         except Exception as exc:
             self._read_token = None
             raise ValueError("只读任务无法启动。") from exc
@@ -244,7 +303,7 @@ class FarmSeedTab(CustomTab):
             token = self._operation = Event()
             self.panel.setEnabled(False)
             self.panel.result.setPlainText(
-                "正在核对待播格和角色，核对通过后按已保存的预设执行。"
+                "正在进入种子管理。核对窗口、角色和预设后，再撤回、扫仓和回填。"
                 if replace == "automatic"
                 else "正在只读核对待播格及角色，确认前不会修改库存。"
             )
@@ -253,7 +312,9 @@ class FarmSeedTab(CustomTab):
                 if self._operation is token:
                     self._approve_operation(error, selection, mode=replace, click=token)
 
-            self._start_scan(after_read, grid_only=True, return_focus=replace != "automatic")
+            self._start_scan(
+                after_read, grid_only=True, return_focus=replace != "automatic", operation=token, selection=selection
+            )
         except (ValueError, RuntimeError, OSError) as exc:
             self._operation_finished(str(exc))
 
@@ -273,6 +334,7 @@ class FarmSeedTab(CustomTab):
             self._operation_finished("游戏连接已更改，未操作。")
             return
         initial = getattr(task, "approval_grid", None)
+        approved_target, self._approval_target = self._approval_target, None
         task.approval_grid = None
         token = self._operation
         if error or initial is None or not token or token.is_set():
@@ -281,7 +343,7 @@ class FarmSeedTab(CustomTab):
         try:
             _batch_grid_key(initial)
             target = self._target(executor)
-            if target[:2] != initial.scope:
+            if approved_target != target or target[:2] != initial.scope:
                 raise ValueError("窗口与待播格读回不属于同一绑定。")
             preset, priority = (selection[2], selection[3]) if selection else (None, ())
             use_default = mode in ("default", "automatic")
@@ -397,11 +459,8 @@ class FarmSeedTab(CustomTab):
             def run():
                 if not active() or self._target(executor) != target:
                     return "连接、窗口或任务已变化，未执行。"
-                if selection:
-                    account, index, _, _ = selection
-                    prefs, latest = store.load_for_preview(account)
-                    if prefs.presets[index] != preset or latest != priority:
-                        return "预设已改变，未操作。"
+                if not _selection_current(store, selection):
+                    return "预设已改变，未操作。"
                 folder = USER_DATA / "farm_attempts"
                 folder.mkdir(parents=True, exist_ok=True)
 

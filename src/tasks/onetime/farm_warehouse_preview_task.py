@@ -18,7 +18,7 @@ class FarmWarehousePreviewTask(BaseGameTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "扫描种子仓库（只读）"
-        self.description = "请先打开种子仓库。任务切回游戏，只横向滚动背包，不取放种子。"
+        self.description = "自动扫描时可先进入种子仓库。手动翻仓请先打开仓库。不会取放种子。"
 
         self.visible = False
         self.support_schedule_task = False

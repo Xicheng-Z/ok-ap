@@ -13,6 +13,7 @@ import numpy as np
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.tasks.farm.category_plan import CategoryPreset
+from src.tasks.farm.hut_navigation import NavigationError, Result
 from src.tasks.farm.local_seed_presets import LOCAL_SCOPE, local_category_store
 from src.tasks.farm.seed_coverage import IncompleteBackpack
 from src.tasks.farm.seed_presets import Seed, Stack
@@ -42,6 +43,7 @@ class PresetControls(TestCase):
         self.store.save_slot(LOCAL_SCOPE, 1, self.preset, expected=None)
         self.enterContext(patch("src.gui.farm_seed_tab.CategoryStore", return_value=self.store))
         self.focus = self.enterContext(patch("src.gui.farm_result_focus.return_to_farm_results"))
+        self.navigate = self.enterContext(patch("src.gui.farm_seed_tab.navigate_to_warehouse", return_value=Result(0)))
         self.ask = self.enterContext(patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes))
         self.scans, self.events, self.typed = 0, [], []
         self.modal: int | None = None
@@ -404,6 +406,7 @@ class PresetControls(TestCase):
                 p.scan_button,
                 p.clear_button,
                 p.details,
+                p.open_button,
                 p.rows,
             ):
                 self.assertTrue(widget.isVisible())
@@ -521,6 +524,91 @@ class PresetControls(TestCase):
         )
         self.assertEqual(self.events.count("scan"), 1, self.panel.result.toPlainText())
         self.assertEqual(self.events.count("seed_store"), 2, self.panel.result.toPlainText())
+
+    def test_navigation_button_stops_after_navigation_and_never_reads_or_grants_stock_write(self):
+        self.navigate.return_value = Result(4)
+        self.panel.open_button.click()
+        QApplication.processEvents()
+        self.navigate.assert_called_once()
+        self.bind.assert_not_called()
+        self.ask.assert_not_called()
+        self.assertEqual([i.kwargs["name"] for i in self.executor.submit.call_args_list], ["种子预设 · 只导航"])
+        self.assertIn("只导航", self.panel.result.toPlainText())
+        self.assertEqual(self.events, [])
+
+    def test_nav_error_never_reaches_grid_or_inventory(self):
+        self.navigate.side_effect = NavigationError("未能确认种子仓库")
+        self.panel.start_button.click()
+        QApplication.processEvents()
+        self.navigate.assert_called_once()
+        self.bind.assert_not_called()
+        self.ask.assert_not_called()
+        self.executor.submit.assert_called_once()
+        self.assertEqual(self.events, [])
+        self.assertIn("未能确认种子仓库", self.panel.result.toPlainText())
+
+    def test_manual_inventory_scan_does_not_nav_or_write(self):
+        self.panel.manual.setChecked(True)
+        self.panel.scan_button.click()
+        QApplication.processEvents()
+        self.navigate.assert_not_called()
+        self.assertNotIn("seed_store", self.events)
+        self.assertNotIn("seed_batch_unload_once", self.events)
+
+    def test_navigated_window_pid_change_rejects_before_reading(self):
+        def change(*args):
+            self.get_pid.return_value = (11, 99)
+            return Result(4)
+
+        self.navigate.side_effect = change
+        self.panel.start_button.click()
+        QApplication.processEvents()
+        self.assertFalse(self.events)
+        self.bind.assert_not_called()
+        self.executor.submit.assert_called_once()
+        self.assertIn("连接", self.panel.result.toPlainText())
+
+    def test_cancel_during_nav_does_not_grant_or_read(self):
+        def cancel(executor, owner, target):
+            owner.set()
+            return Result(4)
+
+        self.navigate.side_effect = cancel
+        self.panel.start_button.click()
+        QApplication.processEvents()
+        self.assertFalse(self.events)
+        self.bind.assert_not_called()
+        self.executor.submit.assert_called_once()
+
+    def test_saved_preset_changes_during_nav_rejects_before_reading(self):
+        updated = CategoryPreset("改名", self.preset.kinds, self.preset.amounts)
+
+        def change(*args):
+            self.store.save_slot(LOCAL_SCOPE, 1, updated, expected=self.preset)
+            return Result(4)
+
+        self.navigate.side_effect = change
+        self.panel.start_button.click()
+        QApplication.processEvents()
+        self.assertFalse(self.events)
+        self.bind.assert_not_called()
+        self.executor.submit.assert_called_once()
+        self.assertIn("预设发生变化", self.panel.result.toPlainText())
+
+    def test_navigated_role_changed_between_preflight_and_write_rejected(self):
+        self.occupy()
+        self.verified_method()
+
+        def submit(fn, *, owner, name, **kwargs):
+            if "本次授权" in name:
+                self.uid = "10000001"
+            return self.submit(fn, owner=owner, name=name, **kwargs)
+
+        self.executor.submit.side_effect = submit
+        self.panel.start_button.click()
+        QApplication.processEvents()
+        self.assertEqual(self.executor.submit.call_count, 2)
+        self.assertFalse(self.events)
 
     def test_clear_still_asks(self):
         self.occupy()
