@@ -67,6 +67,7 @@ class FeatureList(str, Enum):
     mail_claimed_popup = "mail_claimed_popup"
     menu_backpack = "menu_backpack"
     pot_category_all_activated = "pot_category_all_activated"
+    seed_pending_minus = "seed_pending_minus"
     seed_shop_cabbage = "seed_shop_cabbage"
     seed_shop_carrot = "seed_shop_carrot"
     seed_shop_corn = "seed_shop_corn"

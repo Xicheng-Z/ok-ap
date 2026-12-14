@@ -1582,6 +1582,19 @@
       ],
       "area": 3685.0,
       "iscrowd": 0
+    },
+    {
+      "id": 165,
+      "image_id": 26,
+      "category_id": 113,
+      "bbox": [
+        927,
+        649,
+        24,
+        24
+      ],
+      "area": 576,
+      "iscrowd": 0
     }
   ],
   "categories": [
@@ -2042,6 +2055,11 @@
     {
       "id": 112,
       "name": "home_production_queue",
+      "supercategory": ""
+    },
+    {
+      "id": 113,
+      "name": "seed_pending_minus",
       "supercategory": ""
     }
   ]
