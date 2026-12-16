@@ -225,10 +225,56 @@ def main():
                      for i in ([only_slot] if only_slot else range(1,13)))
 
 
+    class Driver:
+        def __init__(self, world):
+            self.world = world
+            self.trace = []
+            self.accept = True
+            self.swap_initial = False
+            self.deny_role = False
+            self.flaky = False
+
+        def prepare(self, task, initial, preset, priority, *, selection_still_current):
+            self.trace.append("prepare")
+            assert task.executor is self.world.executor and initial.scope is self.world.binding
+            assert initial.role == KEY and len(initial.pending) == 12
+            assert selection_still_current()
+            if self.accept:
+                claim = BatchGrid(initial.scope, initial.frame_number, initial.pending, initial.role) if self.swap_initial else initial
+                return N(initial=claim, preset=preset, priority=priority, current=selection_still_current)
+
+        def run(self, task, grant, *, active, journal_dir):
+            assert active() and grant.current() and journal_dir == DATA / "e-attempts"
+            assert self.world.executor.current_job.owner is grant and task.executor is self.world.executor
+            self.trace.append("run")
+            if self.deny_role and self.world.role_changed:
+                self.trace.append("denied-role")
+                return "角色已变化，未开始取放。"
+            self.trace.append("fake-commit")
+            if self.flaky:
+                raise RuntimeError("result not confirmed")
+            return N(status="simulated")
+
+        def describe(self, result):
+            self.trace.append("describe")
+            assert result.status == "simulated"
+            return "模拟整轮结果，不涉及真实游戏。"
+
     class Product(unittest.TestCase):
-        def setup(self, world, *, after_read=None, repeat=False):
-            tab=FarmSeedTab()
+        def setup(self, world, *, after_read=None, repeat=False, apply=False):
+            driver = world.driver = Driver(world)
+            tab = world.tab = (
+                FarmSeedTab(apply_driver=driver, apply_journal_dir=DATA/"e-attempts") if apply else FarmSeedTab()
+            )
             tab.executor=world.executor
+            if apply:
+                from src.tasks.farm.category_plan import CategoryPreset, QUANTITY_LABELS
+                from src.tasks.farm.seed_categories import DEFAULT_PRIORITY
+
+                crop = QUANTITY_LABELS[DEFAULT_PRIORITY[0]]
+                saved = CategoryPreset("固定预设", (crop,), ((crop, 100),))
+                prior = tab._local.load("local-seed-presets").presets[0]
+                tab._local.save_slot("local-seed-presets", 1, saved, expected=prior)
             tab.show()
             self.addCleanup(tab.close)
             action=tab.withdrawal
@@ -253,15 +299,205 @@ def main():
             ):
                 patcher.start()
                 self.addCleanup(patcher.stop)
-            self.assertIn("\u4e0d\u626b\u4ed3",action.notice.text())
-            self.assertEqual(action.clear_button.text(),"\u5168\u90e8\u64a4\u56de")
-            QTest.mouseClick(action.clear_button,Qt.MouseButton.LeftButton)
+            self.assertIn("不扫仓",action.notice.text())
+            self.assertEqual(action.clear_button.text(),"全部撤回")
+            if not apply:
+                self.assertIsNone(action.apply_button)
+                button = action.clear_button
+            else:
+                self.assertEqual(action.apply_button.text(), "按预设开始")
+                return action
+            QTest.mouseClick(button,Qt.MouseButton.LeftButton)
             if repeat:
-                QTest.mouseClick(action.clear_button,Qt.MouseButton.LeftButton)
+                QTest.mouseClick(button,Qt.MouseButton.LeftButton)
             self.assertEqual(world.trace,[])
             self.assertEqual(len(world.executor.jobs),1)
             world.executor.execute_next(action,after_release=after_read)
             return action
+
+        def start_apply(self, w, action, *, after_release=None):
+            QTest.mouseClick(action.apply_button, Qt.MouseButton.LeftButton)
+            QTest.mouseClick(action.apply_button, Qt.MouseButton.LeftButton)
+            QTest.mouseClick(action.clear_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(len(w.executor.jobs), 1)
+            self.assertFalse(w.tab.panel.isEnabled())
+            w.executor.execute_next(action, after_release=after_release)
+
+        def test_e_apply_disabled_in_normal_tab(self):
+            tab=FarmSeedTab()
+            self.addCleanup(tab.close)
+            self.assertIsNone(tab.withdrawal.apply_button)
+            tab.withdrawal._begin_apply()
+            self.assertIsNone(tab.withdrawal._job)
+            self.assertIsNone(tab.withdrawal._worker)
+
+        def test_e_single_click_two_jobs_and_shared_lock(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            self.assertEqual(w.driver.trace, ["prepare"])
+            self.assertEqual(w.trace, ["read-navigation"])
+            self.assertEqual(len(w.executor.jobs),1)
+            grant=w.executor.jobs[0].owner
+            self.assertEqual(grant.preset.name, "固定预设")
+            self.assertTrue(grant.current())
+            w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare","run","fake-commit","describe"])
+            self.assertIn("模拟整轮结果",ac.status.text())
+            self.assertEqual(w.focus_events,["return"])
+            self.assertTrue(w.tab.panel.isEnabled())
+            self.assertTrue(ac.clear_button.isEnabled())
+            self.assertEqual(w.executor.jobs,[])
+
+        def test_e_empty_grid_transfers_for_scan_and_fill_not_a_clear_no_op(self):
+            w=World(initial=EMPTY)
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            self.assertEqual(w.executor.jobs[0].owner.initial.pending,EMPTY)
+            w.executor.execute_next(ac)
+            self.assertIn("fake-commit",w.driver.trace)
+
+        def test_e_unsaved_number_never_enqueues(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            panel=w.tab.panel
+            field=next(field for field in panel.amount_fields.values() if field.value()==100)
+            field.setValue(101)
+            self.assertTrue(panel._has_unsaved_preset())
+            QTest.mouseClick(ac.apply_button,Qt.MouseButton.LeftButton)
+            self.assertEqual((w.trace,w.executor.jobs,w.driver.trace),([],[],[]))
+            self.assertIn("先保存", ac.status.text())
+
+        def test_e_raw_invalid_text_never_enqueues_old_quantity(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            field=next(field for field in w.tab.panel.amount_fields.values() if field.value()==100)
+            field.setFocus()
+            field.lineEdit().selectAll()
+            QTest.keyClick(field.lineEdit(),Qt.Key.Key_Backspace)
+            self.assertTrue(w.tab.panel._has_uncommitted_quantity())
+            QTest.mouseClick(ac.apply_button,Qt.MouseButton.LeftButton)
+            self.assertEqual((w.trace,w.executor.jobs,w.driver.trace),([],[],[]))
+
+        def test_e_selection_canceled_during_read(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            def changed(_):
+                w.tab.panel.slot.setCurrentIndex(1)
+            self.start_apply(w,ac,after_release=changed)
+            self.assertEqual((w.trace,w.executor.jobs,w.driver.trace),(["read-navigation"],[],[]))
+            self.assertIn("取消",ac.status.text())
+
+        def test_e_window_change_after_read_no_prepare(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac,after_release=lambda _:setattr(w,"target_override",(*w.binding,1000)))
+            self.assertEqual((w.trace,w.executor.jobs,w.driver.trace),(["read-navigation"],[],[]))
+
+        def test_e_role_change_inside_read_prevents_prepare(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            # Capture #1 is valid; C's second-frame role must reject a different identity.
+            original=w.capture
+            count=0
+            def switched(device):
+                nonlocal count
+                count+=1
+                if count==2:
+                    w.role_changed=True
+                return original(device)
+            w.capture=switched
+            self.start_apply(w,ac)
+            self.assertGreaterEqual(count,2)
+            self.assertEqual((w.executor.jobs,w.driver.trace),([],[]))
+
+        def test_e_expired_read_does_not_authorize(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac,after_release=lambda _:setattr(w,"ui_clock_shift",121))
+            self.assertEqual((w.executor.jobs,w.driver.trace),([],[]))
+
+        def test_e_prepared_driver_refusal_does_not_queue(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            w.driver.accept=False
+            self.start_apply(w,ac)
+            self.assertEqual((w.executor.jobs,w.driver.trace),([],["prepare"]))
+
+        def test_e_capability_cannot_replace_original_frame_offer(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            w.driver.swap_initial=True
+            self.start_apply(w,ac)
+            self.assertEqual((w.executor.jobs,w.driver.trace),([],["prepare"]))
+
+        def test_e_read_expires_while_queued(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            w.ui_clock_shift=121
+            w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare"])
+            self.assertIn("授权已变化", ac.status.text())
+
+        def test_e_preset_scope_reclassified_after_queue(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            with patch.object(w.tab._registered,"accounts",return_value={"another":"different"}):
+                self.assertFalse(w.executor.jobs[0].owner.current())
+                w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare"])
+            self.assertIn("未开始取放",ac.status.text())
+
+        def test_e_persisted_priority_changes_before_execution(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            old=w.tab._local.load_priority("local-seed-presets")
+            w.tab._local.save_priority("local-seed-presets",tuple(reversed(old)),expected=old)
+            self.assertFalse(w.executor.jobs[0].owner.current())
+            w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare"])
+            self.assertIn("优先级已变化",ac.status.text())
+
+        def test_e_cancel_queued_worker_does_not_run(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            QTest.mouseClick(ac.stop_button,Qt.MouseButton.LeftButton)
+            w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare"])
+            self.assertIn("取消",ac.status.text())
+
+        def test_e_rebound_executor_never_starts_grant(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            w.tab.executor=World().executor
+            w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare"])
+            self.assertIn("窗口或授权已变化",ac.status.text())
+
+        def test_e_role_after_offer_is_still_coordinator_authority(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            self.start_apply(w,ac)
+            w.role_changed=w.driver.deny_role=True
+            w.executor.execute_next(ac)
+            self.assertEqual(w.driver.trace,["prepare","run","denied-role"])
+            self.assertIn("角色已变化",ac.status.text())
+
+        def test_e_unknown_store_never_requeues(self):
+            w=World()
+            ac=self.setup(w,apply=True)
+            w.driver.flaky=True
+            self.start_apply(w,ac)
+            w.executor.execute_next(ac)
+            ac._settle()
+            self.assertEqual(w.driver.trace,["prepare","run","fake-commit"])
+            self.assertEqual(w.executor.jobs,[])
+            self.assertIn("不要重复提交",ac.status.text())
 
         def test_actual_widget_with_actual_clear_jobs(self):
             w=World()

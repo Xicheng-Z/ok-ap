@@ -53,9 +53,11 @@ def _return_focus(executor, owner, origin):
 
 
 class FarmWithdrawAction(QWidget):
-    def __init__(self, get_executor, parent=None):
+    def __init__(self, get_executor, parent=None, *, apply_action=None):
         super().__init__(parent)
         self._executor = get_executor
+        self._apply = apply_action
+        self._applying = False
         self._job = self._token = self._worker = None
         self._focus_origin = None
         self.clear_button = QPushButton("全部撤回", self)
@@ -76,6 +78,17 @@ class FarmWithdrawAction(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.clear_button)
+        self.apply_button = None
+        if apply_action is not None:
+            self.apply_button = QPushButton("按预设开始", self)
+            self.apply_button.setAutoDefault(False)
+            self.apply_button.setToolTip("按所选已保存预设撤回全部待播、扫仓、再回填。不动正在生长的作物。")
+            self.apply_button.clicked.connect(self._begin_apply)
+            layout.addWidget(self.apply_button)
+            self.notice.setText(
+                "全部撤回：只清空待播格，不扫仓或回填。按预设开始：撤回待播、扫仓、再回填。"
+                "两者都不动已种作物，停止不会撤销已完成的操作。"
+            )
         layout.addWidget(self.stop_button)
         layout.addLayout(labels, 1)
         self._timer = QTimer(self)
@@ -152,6 +165,11 @@ class FarmWithdrawAction(QWidget):
         self._job = self._token = None
         self._timer.stop()
         self.clear_button.setEnabled(True)
+        if self.apply_button is not None:
+            self.apply_button.setEnabled(True)
+        if self._applying:
+            self._applying = False
+            self._apply.panel.setEnabled(True)
         self.stop_button.hide()
         self.status.setText(message)
         if refocus is not None:
@@ -169,7 +187,26 @@ class FarmWithdrawAction(QWidget):
         self.stop_button.setEnabled(False)
         self._cancel()
 
-    def _begin(self):
+    def cancel_apply_on_selection_change(self, *_):
+        if self._applying:
+            self._cancel()
+
+    def _begin_apply(self):
+        from src.gui.farm_preset_apply_selection import PresetSelectionRejected
+
+        if self._apply is None or self._token is not None or not self._apply.panel.isEnabled():
+            return
+        try:
+            selection = self._apply.selected()
+        except PresetSelectionRejected as exc:
+            self.status.setText(str(exc))
+            return
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            self.status.setText("预设归属无法确认，未开始。")
+            return
+        self._begin(selection=selection)
+
+    def _begin(self, *, selection=None):
         if self._token is not None:
             return
         executor = self._executor()
@@ -187,9 +224,18 @@ class FarmWithdrawAction(QWidget):
         self._focus_origin = _result_focus_origin(executor, target)
         token = self._token = Event()
         self.clear_button.setEnabled(False)
+        if self.apply_button is not None:
+            self.apply_button.setEnabled(False)
+        self._applying = selection is not None
+        if self._applying:
+            self._apply.panel.setEnabled(False)
+        self.stop_button.setText("停止本轮" if self._applying else "停止撤回")
         self.stop_button.setEnabled(True)
         self.stop_button.show()
-        self.status.setText("正在只读核对待播格；核对通过后自动撤回。")
+        self.status.setText(
+            "正在核对当前角色、待播格及已保存预设。" if self._applying
+            else "正在只读核对待播格；核对通过后自动撤回。"
+        )
 
         def read_offer():
             from src.interaction.mouse import require_current_foreground
@@ -206,8 +252,13 @@ class FarmWithdrawAction(QWidget):
                 return inspect_for_approval(task, task._bind(expected=target[:2]))
 
         try:
-            self._submit(executor, token, "核对待播种子", read_offer,
-                         lambda future: self._continue_clear(future, executor, task, target, token))
+            def continue_action(future):
+                if selection is None:
+                    self._continue_clear(future, executor, task, target, token)
+                else:
+                    self._continue_apply(future, executor, task, target, token, selection)
+
+            self._submit(executor, token, "核对待播种子", read_offer, continue_action)
         except Exception:
             self._finish("待播格核对未入队，未撤回。")
 
@@ -267,6 +318,72 @@ class FarmWithdrawAction(QWidget):
                          lambda result: self._show_result(result, executor, token))
         except Exception:
             self._finish("撤回未入队，未撤回。", refocus=executor)
+
+    def _continue_apply(self, future, executor, task, target, token, selection):
+        from src.tasks.farm.pending_replacement import _batch_grid_key
+        from src.tasks.farm.warehouse_role import valid_role_tag
+
+        action = self._apply
+
+        def offer_fresh():
+            return 0 <= perf_counter() - initial.frame_number / 10_000_000 < 120
+
+        def is_current():
+            return (
+                self._token is token and not token.is_set() and self._executor() is executor
+                and self._free(executor) and self._target(executor) == target
+                and offer_fresh()
+            )
+
+        if token.is_set() or self._token is not token:
+            self._finish("已取消，未开始取放。", refocus=executor)
+            return
+        try:
+            initial = future.result()
+            _batch_grid_key(initial)
+            if initial.scope != target[:2] or not valid_role_tag(initial.role) or not is_current():
+                raise ValueError("当前待播范围无效")
+            visible = action.selected()
+            if visible.store is not selection.store or visible != selection:
+                self._finish("所选预设或优先级已变化，未开始取放。", refocus=executor)
+                return
+            grant = action.prepare(task, initial, selection)
+            if getattr(grant, "initial", None) is not initial or not is_current() or not action.still_current(selection):
+                self._finish("未确认本次预设授权，未开始取放。", refocus=executor)
+                return
+        except Exception:
+            self._finish("窗口、角色、预设或授权未确认，未开始取放。", refocus=executor)
+            return
+
+        def run():
+            from src.interaction.mouse import require_current_foreground
+
+            active = lambda: self._active(executor, task, token, grant)
+            if not active() or self._target(executor) != target:
+                return "窗口或授权已变化，未开始取放。"
+            if not action.still_current(selection) or not active():
+                return "已保存的预设或优先级已变化，未开始取放。"
+            with require_current_foreground():
+                if not active() or self._target(executor) != target or not offer_fresh():
+                    return "窗口或授权已变化，未开始取放。"
+                return action.run(task, grant, active=active)
+
+        def finished(result):
+            if result.cancelled():
+                self._finish("本轮已取消，未开始取放。", refocus=executor)
+                return
+            try:
+                outcome = result.result()
+                message = outcome if isinstance(outcome, str) else action.describe(outcome)
+            except Exception:
+                message = "操作结果未确认。请核对游戏库存，不要重复提交。"
+            self._finish(message, refocus=executor)
+
+        self.status.setText("正在为当前角色撤回、扫仓、回填。已完成的操作不会因停止而撤销。")
+        try:
+            self._submit(executor, grant, "按预设开始：本次授权", run, finished)
+        except Exception:
+            self._finish("本次授权未入队，未开始取放。", refocus=executor)
 
     def _show_result(self, future, executor, token):
         if future.cancelled():
