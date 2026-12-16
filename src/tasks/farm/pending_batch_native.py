@@ -47,7 +47,10 @@ def _claim(directory, grant, slot=None):
     """Write a single exclusive marker before invoking the corresponding input."""
     prefix = Path(directory) / f"seed-native-batch-{grant.operation.hex}"
     suffix = "batch" if slot is None else f"slot-{slot}"
-    path = Path(f"{prefix}-{suffix}.attempted")
+    return _claim_marker(Path(f"{prefix}-{suffix}.attempted"), suffix)
+
+
+def _claim_marker(path, suffix):
     try:
         with path.open("x", encoding="ascii") as marker:
             marker.write(f"{suffix}\n")
@@ -480,10 +483,22 @@ def execute_batch_withdrawal(task, grant, *, active, journal_dir, clock=perf_cou
         or not isfinite(grant.deadline)
     ):
         return ClearResult("invalid_grant")
+    return _run_bound_withdrawal(task, grant, active=active, journal_dir=journal_dir, clock=clock)
+
+
+def _run_bound_withdrawal(
+    task, grant, *, active, journal_dir, clock, make_session=None, check_input=None,
+    scan_after=None, preset=None, priority=(),
+):
+    """Private seam for the separately approved replacement; keep clear-only public."""
+    replacement = scan_after is not None
 
     def permitted():
         now = clock()
-        return type(now) in (float, int) and isfinite(now) and now < grant.deadline and active() is True
+        return (
+            type(now) in (float, int) and isfinite(now) and now < grant.deadline and active() is True
+            and (check_input is None or check_input() is True)
+        )
 
     try:
         _batch_grid_key(grant.initial)
@@ -494,7 +509,10 @@ def execute_batch_withdrawal(task, grant, *, active, journal_dir, clock=perf_cou
         port = task._bind(expected=grant.scope)
         if not same_integrity(win32process.GetWindowThreadProcessId(grant.scope[0])[1]):
             return ClearResult("preflight_unverified", attempts=0)
-        session = WithdrawalSession(task, port, _NativeBinding(grant, grant.role), permitted, clock=clock)
+        session = (
+            make_session(port, permitted) if replacement
+            else WithdrawalSession(task, port, _NativeBinding(grant, grant.role), permitted, clock=clock)
+        )
         if not session.ready() or not permitted():
             return ClearResult("scope_changed")
         if not _claim(journal_dir, grant):
@@ -643,7 +661,7 @@ def execute_batch_withdrawal(task, grant, *, active, journal_dir, clock=perf_cou
             return observe(fence)
         try:
             cached_grid, cached_frame = _read_removed_tail(
-                session, before, slot, fence, refresh_neighbors=grant.operation_mode == "default"
+                session, before, slot, fence, refresh_neighbors=replacement
             )
         except Exception as exc:
             from ok import Logger
@@ -655,12 +673,12 @@ def execute_batch_withdrawal(task, grant, *, active, journal_dir, clock=perf_cou
 
     return clear_grid_then_plan(
         grant.initial,
-        None,
-        priority=(),
+        preset,
+        priority=priority,
         still_current=safe_checkpoint,
         confirm_before=confirm_before,
         remove_once=remove_once,
-        scan_final=None,
+        scan_final=(lambda grid: scan_after(session, grid)) if replacement else None,
         reread_before=lambda grid: observe(grid.frame_number),
-        verify_clear=lambda grid: observe(grid.frame_number),
+        verify_clear=None if replacement else (lambda grid: observe(grid.frame_number)),
     )
