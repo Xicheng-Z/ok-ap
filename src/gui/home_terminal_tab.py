@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from src.data.home_orders import BACKPACK_ITEMS, FOOD_PRIORITIES, TERMINAL_RECIPES, stock_count
 from src.data.lang import get_lang_accessor
 from src.gui.home_item_grid import KEY, ItemGrid, item_icon, matches_item, priority_names
+from src.gui.warehouse_inventory_action import WarehouseInventoryAction
 from src.home.planner import PARTICLES
 from src.home.terminal import MAX_QUANTITY, Rule, TerminalState, terminal_store
 from src.super_queue.store import RuntimeStore
@@ -152,6 +153,8 @@ class HomeTerminalTab(CustomTab):
 
         self.message = Label("", "secondary", word_wrap=True)
         self.add_widget(self.message)
+        self.seed_inventory = WarehouseInventoryAction(lambda: self.executor, self)
+        self.add_widget(self.seed_inventory)
         self.tabs.current_changed.connect(self._page)
         self.timer = QTimer(self)
         self.timer.setInterval(500)
