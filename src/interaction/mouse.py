@@ -6,6 +6,7 @@ import math
 import sys
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import wraps
 
 import win32api
@@ -45,12 +46,28 @@ class InputFocusError(RuntimeError):
     """窗口或鼠标目标失效，本次输入已取消。"""
 
 
+# Some operations perform a separate, bounded focus recovery. Their mouse
+# callbacks may not reactivate a different window between validation and input.
+_require_current = ContextVar("require_current_foreground", default=False)
+
+
+@contextlib.contextmanager
+def require_current_foreground():
+    token = _require_current.set(True)
+    try:
+        yield
+    finally:
+        _require_current.reset(token)
+
+
 def ensure_foreground(hwnd, *, activate=True) -> bool:
     """仅在输入前切换窗口。Windows 可能在 SetForegroundWindow 返回之后才完成切换。"""
     if not hwnd:
         return False
     if win32gui.GetForegroundWindow() == hwnd:
         return True
+    if _require_current.get():
+        return False
     if not activate or not win32gui.IsWindow(hwnd):
         return False
     try:
@@ -194,6 +211,8 @@ def click_down(hwnd, x, y, key="left"):
     # 移动鼠标
     user32.SetCursorPos(screen_x, screen_y)
     require_pointer_target(hwnd, (screen_x, screen_y))
+    if _require_current.get() and key == "left" and win32api.GetAsyncKeyState(win32con.VK_LBUTTON) & 0x8000:
+        raise InputFocusError("左键正被手动按住，已取消仓库输入")
 
     if key == "left":
         user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)

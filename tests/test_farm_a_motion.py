@@ -6,10 +6,13 @@ from src.tasks.farm.warehouse_scan import seed_swipe_motion as motion
 
 
 class AScrollProof(unittest.TestCase):
-    def test_coordinate_contract_no_click_primitive(self):
+    def test_coordinate_contract_and_refuse_unready_drag(self):
         r=proof.STRIP
         self.assertEqual((r.left,r.top,r.right,r.bottom),(304,930,1582,1016))
-        self.assertFalse(hasattr(geometry,'drag_seed_strip'))
+        def forbidden(*args, **kwargs):
+            self.fail('unconfirmed scan issued input')
+        self.assertFalse(geometry.drag_seed_strip(1, r, (1300, 960), (1171, 960),
+            ready=lambda: False, move=forbidden, mouse=None))
         x,y=geometry.card_drag_points(r,(360,750,1300),960,"left")
         self.assertEqual((x,y),((1300,960),(1171,960)))
         self.assertIsNone(geometry.card_drag_points(r,(304,1582),960,"left"))
