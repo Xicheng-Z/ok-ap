@@ -9,10 +9,11 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QListWidget, QPushButton
 
 from src.gui import farm_seed_tab
-from src.gui.farm_seed_panel import FarmSeedPanel
+from src.gui.farm_seed_panel import FarmSeedPanel, _RowGrip
 from src.tasks.farm.category_plan import QUANTITY_LABELS, CategoryPreset, CategoryStore
 from src.tasks.farm.local_seed_presets import LOCAL_SCOPE, local_category_store
 from src.tasks.farm.seed_categories import DEFAULT_PRIORITY
@@ -87,6 +88,32 @@ class PresetTabTest(unittest.TestCase):
         reopened.slot.setCurrentIndex(1)
         self.assertEqual(reopened.amount_fields["wheat"].value(), 55)
 
+    def test_drag_main_crop_handle_then_save_and_reopen_preserves_order(self):
+        _, panel = self.tab()
+        rows = panel.rows
+
+        def order(editor):
+            return tuple(editor.item(i).data(Qt.ItemDataRole.UserRole) for i in range(editor.count()))
+
+        before = order(rows)
+        rows.scrollToTop()
+        self.app.processEvents()
+        first = rows.itemWidget(rows.item(0)).findChild(_RowGrip)
+        target = rows.visualItemRect(rows.item(2)).center()
+        self.assertTrue(rows.viewport().rect().contains(target))
+        release_at = first.mapFrom(rows.viewport(), target)
+        QTest.mousePress(first, Qt.MouseButton.LeftButton, pos=first.rect().center())
+        QTest.mouseMove(first, release_at, delay=40)
+        QTest.mouseRelease(first, Qt.MouseButton.LeftButton, pos=release_at)
+        self.app.processEvents()
+        expected = (*before[1:3], before[0], *before[3:])
+        self.assertEqual(order(rows), expected)
+        self.assertNotEqual(self.local.load(LOCAL_SCOPE).presets[0].row_order, expected)
+        QTest.mouseClick(panel.save_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.local.load(LOCAL_SCOPE).presets[0].row_order, expected)
+        _, reopened = self.tab()
+        self.assertEqual(order(reopened.rows), expected)
+
     def test_click_rename_saved_slot_changes_only_its_name(self):
         _, panel = self.tab()
         with patch.object(QInputDialog, "getText", return_value=("winter", True)):
@@ -157,7 +184,8 @@ class PresetTabTest(unittest.TestCase):
         loader = Mock(side_effect=ValueError("synthetic broken account"))
         _, invalid = self.tab(loader)
         self.assertFalse(invalid.save_button.isEnabled())
-        self.assertIn("synthetic broken account", invalid.result.text())
+        self.assertIn("未切换到本机预设", invalid.result.text())
+        self.assertNotIn("synthetic broken account", invalid.result.text())
         self.assertEqual(self.path.read_bytes(), before)
 
         data = {"account_registry": {"one": {"username": "Fixture 1"}, "two": {"username": "Fixture 2"}}, "accounts": {}}

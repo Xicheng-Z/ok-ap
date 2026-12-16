@@ -132,11 +132,13 @@ class _PriorityList(QListWidget):
 class FarmSeedPanel(QWidget):
     """Edit saved presets using the same schema as the later planting workflow."""
 
-    def __init__(self, store, *, translate=None, account_error=""):
+    def __init__(self, store, *, translate=None, account_error="", choose_store=None):
         super().__init__()
         self.store = store
+        self._choose_store = choose_store
         self._translate = translate
         self._account_error = account_error
+        self._accounts_read_failed = False
         self.prefs: CategoryPreferences | None = None
         self._editor_account = None
         self._editor_slot = -1
@@ -179,7 +181,7 @@ class FarmSeedPanel(QWidget):
         menu = QMenu(self.advanced)
         self.advanced.setMenu(menu)
         priority = menu.addAction("补位顺序…", self.edit_priority)
-        self.discard_action = menu.addAction("放弃未保存的修改", self.load)
+        self.discard_action = menu.addAction("放弃未保存的修改", lambda: self.reload_accounts(discard=True))
         self.discard_action.setVisible(False)
         remove = menu.addAction("删除当前预设…", self.delete_preset)
 
@@ -240,7 +242,10 @@ class FarmSeedPanel(QWidget):
         if self._editor_orphaned or not self._finish_quantity_edit():
             self.result.setText(self.tr("请先完成数量编辑，再重命名预设。"))
             return
+        editor = self._editor_key()
         name, ok = QInputDialog.getText(self, "重命名", "预设名称", text=self._name)
+        if ok and not self._rescope_editor(editor):
+            return
         if ok and name.strip() and self.prefs is not None and 0 <= self.slot.currentIndex() < len(self.prefs.presets):
             self._name = name.strip()
             if self.prefs.presets[self.slot.currentIndex()] and not self._editing_rows:
@@ -402,45 +407,87 @@ class FarmSeedPanel(QWidget):
         else:
             self.fill()
 
-    def reload_accounts(self):
-        valid = self._finish_quantity_edit()
-        keep = not valid or self._has_unsaved_preset() or self._editor_orphaned
-        before = self._editor_account if keep else self.account.currentData()
-        self.account.blockSignals(True)
-        error = ""
+    def _hold_account_draft(self, message):
+        self._editor_orphaned = True
+        self.save_button.setEnabled(False)
+        self.rename.setEnabled(False)
+        self.result.setText(self.tr(message))
+
+    def _editor_key(self):
+        return self.store, self.account.currentData(), self.slot.currentIndex(), self.prefs
+
+    def _check_account_scope(self):
+        if self._choose_store is None:
+            return
         try:
-            self.account.clear()
-            self.account.addItem(self.tr("请选择账号"), "")
+            matched = self._choose_store() is self.store and self.account.currentData() in self.store.accounts()
+        except (ValueError, RuntimeError, OSError):
+            self.reload_accounts()
+            raise
+        if not matched:
+            self.reload_accounts()
+            raise ValueError("账号归属已变化，未写入原草稿或新预设。")
+
+    def _rescope_editor(self, editor):
+        try:
+            self._check_account_scope()
+            if self._editor_key() != editor:
+                raise ValueError("预设归属已变化，未应用刚才的操作。")
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.result.setText(self.tr(str(exc)))
+            return False
+        return True
+
+    def reload_accounts(self, *, discard=False):
+        valid = discard or self._finish_quantity_edit()
+        keep = not discard and (not valid or self._has_unsaved_preset() or self._editor_orphaned)
+        before = self._editor_account if keep else self.account.currentData()
+        try:
             if self._account_error:
                 raise ValueError(self._account_error)
-            for key, label in self.store.accounts().items():
-                self.account.addItem(label, key)
-            self.account.setCurrentIndex(max(0, self.account.findData(before)))
+            store = self._choose_store() if self._choose_store else self.store
+            if store is not self.store:
+                if keep:
+                    self._hold_account_draft("预设归属已变化，草稿仍保留。恢复原账号配置后保存，或在「高级」中放弃修改。")
+                    return
+                before = None
+            accounts = store.accounts()
+            self.store = store
+            if self._accounts_read_failed and not keep and not before:
+                before = None
+            self._accounts_read_failed = False
         except (ValueError, RuntimeError, OSError) as exc:
-            error = str(exc)
-        finally:
-            self.account.blockSignals(False)
-        if before is None and self.account.count() == 2:
-            self.account.blockSignals(True)
-            self.account.setCurrentIndex(1)
-            self.account.blockSignals(False)
-        current = self.account.currentData()
+            self._accounts_read_failed = True
+            if keep:
+                self._hold_account_draft("账号配置无法确认，原草稿仍保留，暂不能保存。")
+                return
+            with QSignalBlocker(self.account):
+                self.account.clear()
+                self.account.addItem(self.tr("请选择账号"), "")
+            self.load()
+            self.result.setText(str(exc) or self.tr("账号配置无法确认，未更改预设。"))
+            return
+        with QSignalBlocker(self.account):
+            self.account.clear()
+            self.account.addItem(self.tr("请选择账号"), "")
+            for key, label in accounts.items():
+                self.account.addItem(label, key)
+            index = 1 if before is None and self.account.count() == 2 else max(0, self.account.findData(before))
+            self.account.setCurrentIndex(index)
         if keep:
-            # Hold the draft and the original optimistic save baseline even if
-            # the old account disappeared. Never save it under another config.
-            self._editor_orphaned = bool(error or before != current)
-            self.save_button.setEnabled(not self._editor_orphaned)
-            self.rename.setEnabled(not self._editor_orphaned)
-            if self._editor_orphaned:
-                self.result.setText(self.tr("原账号不可用，草稿仍保留，暂不能保存。"))
-            elif not valid:
+            # Retain the original optimistic baseline; never save to another scope.
+            if before != self.account.currentData():
+                self._hold_account_draft("原账号不可用，草稿仍保留，暂不能保存。")
+                return
+            self._editor_orphaned = False
+            self.save_button.setEnabled(True)
+            self.rename.setEnabled(True)
+            if not valid:
                 self.result.setText(self.tr("请输入有效数量后再保存。"))
             else:
                 self._preset_edited()
             return
         self.load()
-        if error:
-            self.result.setText(error)
 
     def _has_unsaved_preset(self):
         index = self._editor_slot
@@ -471,6 +518,7 @@ class FarmSeedPanel(QWidget):
                 message = str(exc)
 
         self.save_button.setEnabled(self.prefs is not None)
+        self.rename.setEnabled(self.prefs is not None)
         self.update_slots()
         if hasattr(self, "rows") and self.prefs:
             message = (
@@ -520,6 +568,7 @@ class FarmSeedPanel(QWidget):
 
     def _edit(self, preset):
         try:
+            self._check_account_scope()
             account = self.account.currentData()
             slot = self.slot.currentIndex() + 1
             if self.prefs is None or self._editor_orphaned or not 1 <= slot <= 5:
@@ -584,15 +633,19 @@ class FarmSeedPanel(QWidget):
         )
 
     def delete_preset(self):
+        editor = self._editor_key()
         if (
             QMessageBox.question(self, self.tr("删除预设"), self.tr("仅清空当前账号的这个预设，不改游戏库存。继续吗？"))
             == QMessageBox.StandardButton.Yes
+            and self._rescope_editor(editor)
         ):
             self._edit(None)
 
     def edit_priority(self):
-        account = self.account.currentData()
         try:
+            self._check_account_scope()
+            editor = self._editor_key()
+            account = self.account.currentData()
             draft = PriorityDraft(account, self.store.load_priority(account))
         except (ValueError, RuntimeError, OSError) as exc:
             self.result.setText(self.tr("无法读取补位顺序，未修改配置：{error}").format(error=exc))
@@ -671,6 +724,9 @@ class FarmSeedPanel(QWidget):
             sync_rows()
 
         def save_priority():
+            if not self._rescope_editor(editor):
+                dialog.reject()
+                return
             try:
                 draft.commit(self.store, self.account.currentData())
             except (ValueError, RuntimeError, OSError) as exc:
