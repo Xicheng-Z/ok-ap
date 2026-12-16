@@ -111,7 +111,7 @@ class _Capture:
 class FrameBoundary:
     """Only the trusted capture hook can issue frames; decoders see a frozen copy."""
 
-    def __init__(self, device, current_scope, capture_timed, page_is_warehouse, decode):
+    def __init__(self, device, current_scope, capture_timed, page_is_warehouse, decode, *, publication_check=None):
         self._device = device
         self._scope_reader = current_scope
         self._scope = current_scope()
@@ -120,6 +120,7 @@ class FrameBoundary:
         self._capture = capture_timed  # production intent: capture_manual_timed_frame, never a file input
         self._warehouse = page_is_warehouse
         self._decode = decode
+        self._publication_check = publication_check
         self._session = object()
         self._last_stamp = None
         self._issued = self._staged = None
@@ -178,6 +179,9 @@ class FrameBoundary:
         if self._staged is None or event.frame_ref is not self._issued or self._issued is None:
             raise IncompleteBackpack("同一时刻不能代替同一帧")
         result = self._staged.bind(event, session=self._session, bridge_ticket=ticket)
+        if self._publication_check is not None:
+            self._publication_check(self._issued.snapshot)
+            self._check_scope()
         self._issued = self._staged = None  # No reuse during later request.
         return result
 

@@ -41,6 +41,7 @@ class WarehousePreviewProvider:
         timeout_seconds=SCAN_LIMIT,
         presentation_scope=None,
         coverage_trace=None,
+        publication_check=None,
     ):
         """Call from the queued scanner task, not from the Qt button.
 
@@ -80,7 +81,10 @@ class WarehousePreviewProvider:
                         )
                 return rows
 
-            boundary = FrameBoundary(device, current_scope, capture_timed, reader.is_warehouse, decode)
+            boundary = FrameBoundary(
+                device, current_scope, capture_timed, reader.is_warehouse, decode,
+                publication_check=publication_check,
+            )
 
             def active_attempt(index, direction, capture):
                 with self._lock:

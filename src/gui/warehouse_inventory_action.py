@@ -1,5 +1,6 @@
 """The home terminal's normal one-click seed inventory action."""
 
+from datetime import datetime
 from threading import Event
 
 from PySide6.QtCore import QTimer
@@ -7,6 +8,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, 
 
 from src.gui.farm_result_focus import return_to_farm_results
 from src.tasks.farm.hut_navigation import NavigationError, navigate_to_warehouse
+from src.tasks.farm.seed_categories import QUANTITY_LABELS
 from src.tasks.farm.seed_coverage import IncompleteBackpack
 from src.tasks.farm.warehouse_scan.preview_runtime import preview_provider
 
@@ -172,10 +174,12 @@ class WarehouseInventoryAction(QWidget):
             preview_provider.invalidate()
             self.status.setText(task.scan_error or "扫描未完成。")
         else:
-            self.status.setText(f"扫描完成：{len(rows)} 个卡位")
-            self.result.setPlainText("\n".join(
-                f"{label} · {stars} 星 × {count}" if stars else f"{label} · 无星 × {count}"
-                for label, stars, count in rows
-            ))
+            self.status.setText(f"本次扫描 {datetime.now():%H:%M:%S}：{len(rows)} 个卡位")
+            lines = []
+            for kind, stars, count in rows:
+                label = QUANTITY_LABELS.get(kind, "未知品类")
+                rating = f"{stars} 星" if stars else "无星"
+                lines.append(f"{label} · {rating} × {count}")
+            self.result.setPlainText("\n".join(lines))
             self.result.show()
         return_to_farm_results(executor)

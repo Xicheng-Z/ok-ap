@@ -196,6 +196,7 @@ def navigate_to_warehouse(executor, owner, expected):
             and device is executor.device_manager
             and device.hwnd_window is win
             and win.hwnd == hwnd
+            and bool(getattr(win, "pos_valid", False))
             and (win.top_hwnd or hwnd) == top
             and device.capture_method is method
             and executor.method is method

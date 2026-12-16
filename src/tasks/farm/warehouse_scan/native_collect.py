@@ -8,7 +8,7 @@ from time import perf_counter
 from ..seed_coverage import IncompleteBackpack
 from ..seed_coverage_diagnostics import CoverageTrace
 from ..warehouse_page_reader import WarehousePageReader
-from ..warehouse_role import read_role, valid_role_tag
+from ..warehouse_role import ReadOnlyRoleContinuity, read_role, valid_role_tag
 from .horizontal_scroll import HorizontalScroll
 from .window_preview import AFTER_CLEAR_SCAN_LIMIT, SCAN_LIMIT, WindowScope
 
@@ -81,6 +81,7 @@ def collect_native(
     deadline = perf_counter() + timeout_seconds
     coverage_trace = CoverageTrace(report_motion) if callable(report_motion) else None
     readonly = presentation_current is not None
+    role_continuity = ReadOnlyRoleContinuity(recognize_digits) if readonly and confirm_role is None else None
     guard = _ReleaseGuard(input_layer) if guarded else None
     active = collecting = False
     fence = anchor = None
@@ -131,7 +132,11 @@ def collect_native(
         # readable; without it a normal scan may finish but cannot be resumed.
         nonlocal anchor
         if fence is not None:
-            return read_role(frame, recognize_digits) == anchor
+            expected = role_continuity.anchor if role_continuity is not None else anchor
+            return valid_role_tag(expected) and read_role(frame, recognize_digits) == expected
+        if role_continuity is not None:
+            # Motion frames must not choose the role. Only ordered pages do.
+            return True
         if anchor is None:
             with contextlib.suppress(ValueError, TypeError, IndexError, RuntimeError):
                 anchor = read_role(frame, recognize_digits)
@@ -262,6 +267,7 @@ def collect_native(
             recover_edges=recover_edges,
             timeout_seconds=timeout_seconds,
             **({"coverage_trace": coverage_trace} if coverage_trace is not None else {}),
+            **({"publication_check": role_continuity.check} if role_continuity is not None else {}),
         )
 
     provider.invalidate()
@@ -279,7 +285,9 @@ def collect_native(
                     or guard is None
                     or attempt == 2
                     or not guard.released
-                    or (confirm_role is None and not valid_role_tag(anchor))
+                    or (confirm_role is None and not valid_role_tag(
+                        role_continuity.anchor if role_continuity is not None else anchor
+                    ))
                     or client.foreground_handle() in (hwnd, root)
                 ):
                     raise

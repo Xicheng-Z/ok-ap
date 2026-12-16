@@ -57,7 +57,7 @@ class HomeTerminalSeedScan(unittest.TestCase):
     def test_click_runs_navigation_then_native_worker_and_displays_inventory(self):
         terminal, action = self.terminal()
         target = (191, 7, 13)
-        ordered = [("番茄类", 2, 20), ("番茄类", 2, 30), ("月麻", 0, 5)]
+        ordered = [("tomato", 2, 20), ("tomato", 2, 30), ("moon_hemp", 0, 5)]
         with (
             patch.object(action, "_target", return_value=target),
             patch.object(action, "_new_task", return_value=self.worker),
@@ -73,8 +73,11 @@ class HomeTerminalSeedScan(unittest.TestCase):
             self.worker.run.assert_called_once()
             navigate.assert_called_once()
             focus.assert_called_once_with(self.executor)
-            self.assertEqual(len(action.result.toPlainText().splitlines()), 3)
-            self.assertIn("月麻 · 无星 × 5", action.result.toPlainText())
+            self.assertEqual(
+                action.result.toPlainText().splitlines(),
+                ["番茄类 · 2 星 × 20", "番茄类 · 2 星 × 30", "月麻 · 无星 × 5"],
+            )
+            self.assertRegex(action.status.text(), r"^本次扫描 [0-9]{2}:[0-9]{2}:[0-9]{2}：3 个卡位$")
         terminal.close()
 
     def test_another_job_is_not_interrupted(self):
