@@ -98,6 +98,60 @@ class GameInteraction(PostMessageInteraction):
         require_foreground(self.hwnd_window.hwnd, activate=activate)
         return super().input_text(text, activate=False)
 
+    @_serialized_input
+    def replace_numeric_field_text(self, digits):
+        """Replace current focused numeric text; never submit or steal focus."""
+        if not (
+            isinstance(digits, str)
+            and digits.isascii()
+            and digits.isdecimal()
+            and not digits.startswith("0")
+            and len(digits) <= 6
+        ):
+            return False
+        hwnd = self.hwnd_window.hwnd
+        require_foreground(hwnd, activate=False)
+        if (
+            self._held_buttons
+            or self._pressed_keys
+            or any(
+                win32api.GetAsyncKeyState(key) & 0x8000
+                for key in (win32con.VK_CONTROL, win32con.VK_SHIFT, win32con.VK_MENU, 0x41)
+            )
+        ):
+            return False
+        # Literal editing shortcut: do not apply the user's in-game key remaps.
+        ctrl, a = Key.ctrl_l, KeyCode.from_vk(0x41)
+        self.keyboard.press(ctrl)
+        try:
+            require_foreground(hwnd, activate=False)
+            self.keyboard.press(a)
+            try:
+                time.sleep(0.04)
+            finally:
+                self.keyboard.release(a)
+        finally:
+            self.keyboard.release(ctrl)
+        # Keep selection and digits on the same Windows input stream.
+        # Posting WM_CHAR immediately after a physical shortcut can get out
+        # of order with Unity's processing of the selection.
+        time.sleep(0.13)
+        for digit in digits:
+            require_foreground(hwnd, activate=False)
+            if any(
+                win32api.GetAsyncKeyState(key) & 0x8000
+                for key in (win32con.VK_CONTROL, win32con.VK_SHIFT, win32con.VK_MENU)
+            ):
+                return False
+            key = KeyCode.from_vk(ord(digit))
+            self.keyboard.press(key)
+            try:
+                time.sleep(0.035)
+            finally:
+                self.keyboard.release(key)
+            time.sleep(0.035)
+        return True
+
     def right_click(self, x=-1, y=-1, move_back=False, name=None):
         return self.click(x, y, move_back=move_back, name=name, key="right")
 
