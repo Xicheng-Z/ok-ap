@@ -12,13 +12,16 @@ def _game_handles(executor):
     )
 
 
-def _restore(window, allowed, foreground, alert):
+def _restore(window, allowed, foreground, alert, still_idle=None):
     try:
         if not isValid(window) or (not window.isVisible() and not window.isMinimized()):
             return
         if window.isActiveWindow():
             return
-        if foreground() in allowed:
+        from_game = foreground() in allowed
+        if still_idle is not None and still_idle() is not True:
+            return
+        if from_game:
             window.bring_to_front()
         # Windows may decline activation, or the user may be in another app.
         # In either case do not repeatedly steal focus; signal completion once.
@@ -28,7 +31,7 @@ def _restore(window, allowed, foreground, alert):
         return
 
 
-def return_to_farm_results(executor):
+def return_to_farm_results(executor, *, still_idle=None):
     """Queue one Qt callback; never send keys or create/reopen a window."""
     try:
         import win32gui
@@ -42,7 +45,9 @@ def return_to_farm_results(executor):
         QTimer.singleShot(
             0,
             window,
-            lambda: _restore(window, allowed, win32gui.GetForegroundWindow, lambda w: QApplication.alert(w, 3500)),
+            lambda: _restore(
+                window, allowed, win32gui.GetForegroundWindow, lambda w: QApplication.alert(w, 3500), still_idle
+            ),
         )
     except (RuntimeError, TypeError, ImportError):
         return

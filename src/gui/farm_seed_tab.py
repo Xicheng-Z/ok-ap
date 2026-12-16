@@ -6,6 +6,7 @@ from ok.ui.qt.widget.CustomTab import CustomTab
 
 from src.core.user_data import USER_DATA
 from src.gui.farm_seed_panel import FarmSeedPanel
+from src.gui.farm_withdraw_action import FarmWithdrawAction
 from src.tasks.account.account_scope_store import get_store_path, load_overrides, update_overrides
 from src.tasks.farm.category_plan import CategoryStore
 from src.tasks.farm.local_seed_presets import local_category_store
@@ -30,6 +31,8 @@ class FarmSeedTab(CustomTab):
         self._local = CategoryStore(local.read, update_local)
         self.panel = FarmSeedPanel(self._registered, translate=self.tr, choose_store=self._preset_store)
         self.add_widget(self.panel, 1)
+        self.withdrawal = FarmWithdrawAction(lambda: self.executor, self)
+        self.add_widget(self.withdrawal)
 
     def _preset_store(self):
         try:
