@@ -1,6 +1,7 @@
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
+from math import isfinite
 
 import numpy as np
 import psutil
@@ -50,10 +51,30 @@ def _focus_child_window(window) -> bool:
     return _child_in_front(window)
 
 
+def _timed_source_matches_window(method, child: bool) -> bool:
+    if child:
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
+
+        return isinstance(method, ChildSessionCaptureMethod)
+    from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
+
+    return isinstance(method, WindowsGraphicsCaptureMethod)
+
+
+def _local_in_front(window) -> bool:
+    try:
+        front = win32gui.GetForegroundWindow()
+        return bool(front and front in (window.hwnd, window.top_hwnd))
+    except (OSError, pywintypes.error):
+        return False
+
+
 @contextmanager
-def capture_window(device, method):
+def capture_window(device, method, *, require_timed_foreground=False):
     """取帧前后核对连接和窗口。只有子会话需要激活并复核远端焦点。"""
     if isinstance(method, CloudCapture):
+        if require_timed_foreground:
+            raise ManualCaptureError("云游戏画面暂不提供经过确认的原始帧时间。")
         window = method.hwnd_window
         hwnd = window.hwnd
 
@@ -80,9 +101,14 @@ def capture_window(device, method):
         return device.capture_method is method and device.hwnd_window is window and method.hwnd_window is window
 
     child = is_child_session_window(window)
-    if child:
+    if require_timed_foreground and not _timed_source_matches_window(method, child):
+        raise ManualCaptureError("当前捕获方式未提供经过确认的原始帧时间。")
+    if child or require_timed_foreground:
         try:
-            focused = _focus_child_window(window)
+            if child:
+                focused = _child_in_front(window) if require_timed_foreground else _focus_child_window(window)
+            else:
+                focused = _local_in_front(window)
         except (OSError, pywintypes.error):
             focused = False
         if not focused:
@@ -99,6 +125,8 @@ def capture_window(device, method):
             raise ManualCaptureError("截图时游戏窗口已失去焦点，请重试。")
     if not still_connected() or window_id(window) != hwnd:
         raise ManualCaptureError("未能获取游戏画面，请重试。")
+    if require_timed_foreground and not child and not _local_in_front(window):
+        raise ManualCaptureError("截图时游戏窗口已失去焦点，请重试。")
 
 
 def capture_manual_frame(device):
@@ -111,6 +139,41 @@ def capture_manual_frame(device):
     if frame is None:
         raise ManualCaptureError("未能获取游戏画面，请重试。")
     return frame
+
+
+def _native_stamp_is_ready(stamp, method):
+    """Wait once for a real WGC clock lead; never rewrite the original stamp."""
+    if type(stamp) not in (int, float) or not isfinite(stamp) or stamp < 0:
+        return False
+    started = time.perf_counter()
+    lead = stamp - started
+    if lead <= 0:
+        return True
+    # A native compositor frame may lead an immediate QPC reading by ~1-2 ms.
+    # Limit both the requested sleep and how late a scheduled wake can certify it.
+    from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
+
+    if not isinstance(method, WindowsGraphicsCaptureMethod) or lead > 0.004:
+        return False
+    time.sleep(lead)
+    return stamp <= time.perf_counter() <= started + 0.012
+
+
+def capture_manual_timed_frame(device) -> tuple[np.ndarray, float]:
+    """仅限已置前的 WGC 或子会话；返回同一帧的像素与原生 QPC 秒。"""
+    with capture_window(device, getattr(device, "capture_method", None), require_timed_foreground=True) as method:
+        try:
+            frame = method.get_frame(busy_wait=CAPTURE_BUSY_WAIT)
+        except CaptureException as exc:
+            raise ManualCaptureError("未能获取游戏画面，请重试。") from exc
+        if frame is None:
+            raise ManualCaptureError("未能获取游戏画面，请重试。")
+        # The timestamp belongs to this get_frame call on the current thread.
+        # Read before exit callbacks can invalidate or replace the observation.
+        stamp = getattr(method, "frame_timestamp", None)
+        if stamp is None or not _native_stamp_is_ready(stamp, method):
+            raise ManualCaptureError("未能确认截图原始时间，请重试。")
+    return frame, stamp
 
 
 def matches_window_sample(previous: tuple[int | None, np.ndarray] | None, hwnd: int | None, pixels: np.ndarray) -> bool:

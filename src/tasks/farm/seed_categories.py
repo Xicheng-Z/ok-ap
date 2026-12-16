@@ -44,3 +44,16 @@ PRIORITY_NAMES = {
     "carrot": "胡萝卜",
 }
 DEFAULT_PRIORITY = tuple(PRIORITY_NAMES)
+
+
+UNSTARRED = {"moon_hemp": "月麻", "cloud_cotton": "云棉"}
+QUANTITY_LABELS = LABELS | UNSTARRED | EXACT_OFFICIAL_LABELS
+
+
+def valid_seed_tier(kind, tier):
+    return (
+        isinstance(kind, str)
+        and kind in QUANTITY_LABELS
+        and type(tier) is int
+        and (tier == 0 if kind in UNSTARRED else 1 <= tier <= 5)
+    )
